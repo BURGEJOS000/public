@@ -1,0 +1,62 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__Claude_Preview__preview_snapshot",
+      "mcp__Claude_Preview__preview_screenshot",
+      "mcp__Claude_Preview__preview_console_logs",
+      "mcp__Claude_Preview__preview_network",
+      "mcp__Claude_Preview__preview_logs",
+      "mcp__Claude_in_Chrome__read_page",
+      "mcp__Claude_in_Chrome__read_console_messages",
+      "mcp__Claude_in_Chrome__find",
+      "mcp__visualize__read_me"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "shell": "bash",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/require-worktree.sh\"",
+            "statusMessage": "Enforcing worktree isolation"
+          },
+          {
+            "type": "command",
+            "shell": "bash",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/require-codeowners-approval.sh\"",
+            "statusMessage": "Enforcing CODEOWNERS path guard"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "shell": "bash",
+            "if": "Bash(gh pr *)",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/require-pr-linkage.sh\"",
+            "statusMessage": "Enforcing PR issue+milestone linkage"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "shell": "bash",
+            "if": "Bash(gh pr merge *)",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/qa-deploy-reminder.sh\"",
+            "statusMessage": "Checking for QA deploy reminder"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,71 @@
+name: Sweep stale in-progress claims
+
+# Scheduled backstop for release-claim.yml (the event-driven claim release).
+#
+# release-claim.yml removes the `in-progress` label when an issue/PR CLOSES, but
+# only if it catches the close event: items closed before that workflow existed,
+# closed while the self-hosted runner was busy/offline (the event run is lost), or
+# lost to a label-read race keep a stale claim. Stale claims corrupt the one signal
+# the whole work-tracking protocol depends on ("what is actually being worked"):
+# an audit on 2026-06-22 found 16 closed issues + 2 merged PRs still labelled.
+#
+# This sweep runs on a schedule and removes `in-progress` from ANY closed issue or
+# closed/merged PR that still carries it - guaranteeing eventual cleanup regardless
+# of whether the close event was caught. release-claim.yml stays the fast path.
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'   # every 6 hours, offset off the hour
+  workflow_dispatch:          # allow a manual sweep
+
+permissions:
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: sweep-stale-claims
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    name: Remove in-progress from closed items
+    runs-on: ubuntu-latest # was [self-hosted, {{RUNNER_LABEL}}]
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const LABEL = 'in-progress';
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            // One Search query covers both issues and PRs; is:closed includes
+            // merged PRs (a merged PR is closed).
+            const q = `repo:${owner}/${repo} is:closed label:"${LABEL}"`;
+            // advanced_search: 'true' pins the new search backend explicitly so a
+            // default flip during GitHub's migration can't silently change results.
+            const items = await github.paginate(
+              github.rest.search.issuesAndPullRequests,
+              { q, per_page: 100, advanced_search: 'true' },
+            );
+            if (!items.length) {
+              core.info(`No closed items still carry \`${LABEL}\`.`);
+              return;
+            }
+
+            let cleared = 0;
+            for (const it of items) {
+              try {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: it.number,
+                  name: LABEL,
+                });
+                cleared++;
+                core.info(`Cleared stale \`${LABEL}\` on #${it.number} (${it.pull_request ? 'PR' : 'issue'}).`);
+              } catch (err) {
+                // 404 == label already gone (concurrent release); ignore.
+                if (err.status !== 404) core.warning(`#${it.number}: ${err.message}`);
+              }
+            }
+            core.info(`Swept ${cleared}/${items.length} stale \`${LABEL}\` claim(s).`);

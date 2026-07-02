@@ -1,0 +1,154 @@
+name: Branch Naming
+
+# Enforce the milestone-folder branch convention (agents.md Worktrees):
+# new branches live under `m<N>/<type>/<rest>` (e.g. m2/feat/calendar-ui,
+# m4/auto/issue-504), where `m<N>` is the lowercase milestone of the issue the
+# PR closes. This makes the branch namespace mirror the milestone structure
+# (M1...M6) so it's obvious which milestone a branch/PR belongs to.
+#
+# WHY a CI check and not a name-only regex: the milestone lives on the linked
+# *issue*, not the branch. So the check must resolve the PR's linked issue
+# (closingIssuesReferences, or a Closes/Fixes/Resolves #<n> in the body), read
+# that issue's milestone, and compare its `m<N>` form to the branch's prefix.
+#
+# GRANDFATHERING (new branches only): a head branch that does NOT start with a
+# `m<N>/` segment is treated as pre-convention and PASSES untouched. This is the
+# deliberate scope decision in #504 - the ~40 in-flight PR branches are not
+# renamed, so they must not be retroactively failed. The check only bites a
+# branch that opts into the namespace by carrying a `m<N>/` prefix and gets the
+# milestone wrong. Once all live branches have rolled over, the grandfather
+# clause can be tightened to require the prefix.
+#
+# NO-MILESTONE / NO-LINK policy (agents.md Rule A): every PR must be linked to an
+# issue AND a milestone. require-pr-linkage.sh already enforces that at create/
+# merge time. This check is about the PREFIX matching, so when a `m<N>/`-prefixed
+# branch's linked issue can't be resolved or has no milestone, we FAIL with a
+# pointer to set the milestone - an `m<N>/` branch is an explicit claim of a
+# milestone, so an unresolvable one is a real mismatch, not a grandfathered case.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited]
+
+# Least privilege: read-only - the check only inspects the PR, issue, and
+# milestone; it never writes labels/comments. A red check is the signal.
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+# One check per PR; cancel a superseded run when a new event arrives.
+concurrency:
+  group: branch-naming-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  branch-naming:
+    name: Branch milestone-folder naming
+    runs-on: ubuntu-latest # was [self-hosted, {{RUNNER_LABEL}}]
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const branch = pr.head.ref;
+
+            // 1. GRANDFATHER: branches without a m<N>/ prefix are pre-convention.
+            //    Anchored to the FIRST path segment so "feat/m2-thing" (no folder)
+            //    is grandfathered but "m2/feat/thing" opts in.
+            const prefixMatch = branch.match(/^m(\d+)\//i);
+            if (!prefixMatch) {
+              core.info(
+                `Branch "${branch}" has no m<N>/ milestone-folder prefix - ` +
+                `grandfathered (pre-convention). See agents.md Worktrees. PASS.`,
+              );
+              return;
+            }
+            const branchMilestone = `m${prefixMatch[1]}`.toLowerCase();
+            core.info(`Branch "${branch}" claims milestone "${branchMilestone}".`);
+
+            // 2. Resolve the linked issue. Prefer the API's closingIssuesReferences
+            //    (populated from "Closes/Fixes/Resolves #<n>" once GitHub parses the
+            //    body); fall back to scanning the body ourselves so a freshly-opened
+            //    PR isn't failed before the API catches up.
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            let linkedNumbers = [];
+            try {
+              const res = await github.graphql(
+                `query($owner:String!,$repo:String!,$number:Int!){
+                   repository(owner:$owner,name:$repo){
+                     pullRequest(number:$number){
+                       closingIssuesReferences(first:10){ nodes{ number } }
+                     }
+                   }
+                 }`,
+                { owner, repo, number: pr.number },
+              );
+              linkedNumbers =
+                res.repository.pullRequest.closingIssuesReferences.nodes.map(
+                  (n) => n.number,
+                );
+            } catch (err) {
+              core.info(`closingIssuesReferences query failed (${err.message}); falling back to body scan.`);
+            }
+            if (linkedNumbers.length === 0) {
+              const body = pr.body || '';
+              const re = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b/gi;
+              let m;
+              while ((m = re.exec(body)) !== null) {
+                linkedNumbers.push(parseInt(m[1], 10));
+              }
+            }
+
+            if (linkedNumbers.length === 0) {
+              core.setFailed(
+                `Branch "${branch}" uses the m<N>/ milestone-folder convention but the PR ` +
+                `is not linked to an issue, so its milestone can't be verified. Add a ` +
+                `Closes/Fixes/Resolves #<n> line to the PR body (agents.md Rule A).`,
+              );
+              return;
+            }
+
+            // 3. Read the linked issue(s) milestone(s). A PASS needs at least one
+            //    linked issue whose milestone matches the branch prefix - covers
+            //    bundled "Closes #a, #b" PRs without forcing every issue to match.
+            const seen = [];
+            for (const num of linkedNumbers) {
+              let issue;
+              try {
+                ({ data: issue } = await github.rest.issues.get({
+                  owner,
+                  repo,
+                  issue_number: num,
+                }));
+              } catch (err) {
+                core.info(`Could not fetch issue #${num} (${err.message}); skipping.`);
+                continue;
+              }
+              const title = issue.milestone && issue.milestone.title;
+              if (!title) {
+                seen.push(`#${num}: (no milestone)`);
+                continue;
+              }
+              // Allow milestone titles like "M26", "m26", or "M26 - Description"
+              // (the descriptive-suffix form started with M26; /^m(\d+)$/i only matched
+              // the bare form).
+              const mMatch = String(title).match(/^m(\d+)(?:[^0-9]|$)/i);
+              const issueMilestone = mMatch ? `m${mMatch[1]}`.toLowerCase() : title;
+              seen.push(`#${num}: ${title} (-> ${issueMilestone})`);
+              if (mMatch && issueMilestone === branchMilestone) {
+                core.info(
+                  `Branch prefix "${branchMilestone}" matches issue #${num} milestone ` +
+                  `"${title}". PASS.`,
+                );
+                return;
+              }
+            }
+
+            core.setFailed(
+              `Branch "${branch}" milestone-folder prefix "${branchMilestone}" does not match ` +
+              `the milestone of its linked issue(s): ${seen.join('; ')}. ` +
+              `Rename the branch to m<N>/<type>/<rest> matching the issue's milestone ` +
+              `(e.g. "M2" -> "m2/..."), or fix the issue's milestone. See agents.md Worktrees.`,
+            );

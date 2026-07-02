@@ -1,0 +1,84 @@
+name: Auto-ready PR on unblock
+
+# Closes the draft-stranding gap in the Agent work-tracking protocol.
+#
+# The implement loop opens an ahead-of-time PR for a `blocked:*` issue as a DRAFT
+# (scripts/implement-run.ps1) with a body marker "Implemented ahead of time;
+# a human marks this ready for review once the block clears." The review and merge
+# loops both SKIP drafts (scripts/select-work.ps1) — so when the block label is
+# later removed, nothing flips the PR to ready and it stays invisible to the loops.
+# This stranded the entire M2 ahead-of-time backlog at the M1->M2 boundary (~17 PRs
+# of finished work that never got reviewed or merged until a human noticed).
+#
+# This workflow removes the manual step: when a `blocked:*` label is removed from
+# such a draft and no other `blocked:*` label remains, mark it ready for review.
+# It acts ONLY on loop-created ahead-of-time drafts (body marker required), so a
+# human's intentional WIP draft is never auto-readied. Self-hosted {{RUNNER_LABEL}}
+# pool, like the other label-op workflows (release-claim.yml).
+
+# All PRs in this repo are same-repo (agent-pushed branches), so `pull_request`
+# carries a read-write token and we avoid the secret-exposure surface of
+# `pull_request_target`. This workflow never checks out PR code regardless.
+on:
+  pull_request:
+    types: [unlabeled]
+
+# Least privilege: only flip draft->ready and comment.
+permissions:
+  pull-requests: write
+
+concurrency:
+  group: auto-ready-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  auto-ready:
+    name: Mark ready when a block clears
+    runs-on: ubuntu-latest # was [self-hosted, {{RUNNER_LABEL}}]
+    # Only when the removed label is a blocked:* label.
+    if: ${{ startsWith(github.event.label.name, 'blocked:') }}
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const number = pr.number;
+            const removed = context.payload.label.name;
+
+            // Must currently be a draft.
+            if (!pr.draft) {
+              core.info(`PR #${number} is not a draft - nothing to do.`);
+              return;
+            }
+            // Must have NO remaining blocked:* label.
+            const stillBlocked = (pr.labels ?? []).some(
+              (l) => (typeof l === 'string' ? l : l.name).startsWith('blocked:'),
+            );
+            if (stillBlocked) {
+              core.info(`PR #${number} still carries a blocked:* label - leaving as draft.`);
+              return;
+            }
+            // Only auto-ready loop-created ahead-of-time blocked drafts, never a
+            // human's intentional WIP draft. The implement loop stamps this marker.
+            const body = pr.body ?? '';
+            if (!body.includes('Implemented ahead of time')) {
+              core.info(`PR #${number} lacks the ahead-of-time draft marker - leaving as draft.`);
+              return;
+            }
+
+            // markPullRequestReadyForReview is GraphQL-only; needs the PR node id.
+            await github.graphql(
+              `mutation($id: ID!) {
+                 markPullRequestReadyForReview(input: { pullRequestId: $id }) {
+                   pullRequest { isDraft }
+                 }
+               }`,
+              { id: pr.node_id },
+            );
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: number,
+              body: `🤖 Auto-marked **ready for review**: the \`${removed}\` block cleared and no other \`blocked:*\` label remains. The review + merge loops (which skip drafts) can now pick this up.`,
+            });
+            core.info(`Marked PR #${number} ready for review.`);
